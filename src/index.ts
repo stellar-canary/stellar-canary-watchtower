@@ -1,0 +1,404 @@
+import crypto from 'node:crypto';
+import cors from 'cors';
+import express from 'express';
+import { computeRiskBreakdown, sha256Hex } from './analyzer.js';
+import {
+  buildUnsignedEscapeXdr,
+  evaluateSeatsForAlert,
+  executeLiveTestnetEscape,
+} from './ejector.js';
+import { fetchAssetSnapshot, fetchLatestLedger } from './horizon.js';
+import { loadState, saveState } from './store.js';
+import { createTestnetSandbox, mutateTestnetSandbox } from './testnetSandbox.js';
+import {
+  CanaryAlert,
+  EjectorSeat,
+  NetworkId,
+  TRIGGER_CRITICAL_SCORE,
+  TRIGGER_FLAG_TOGGLE,
+  TRIGGER_SIGNER_CHANGE,
+  TRIGGER_SUPPLY_SPIKE,
+  TRIGGER_TOML_TAMPER,
+  TriggerType,
+  WatchedAsset,
+} from './types.js';
+import { POLL_INTERVAL_MS, WatchdogEngine } from './watchdog.js';
+
+const PORT = Number(process.env.PORT || 4001);
+
+const state = loadState();
+const watchdog = new WatchdogEngine(state);
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+function sanitizeSandbox(sandbox: typeof state.sandbox) {
+  if (!sandbox) return null;
+  return {
+    active: sandbox.active,
+    issuerPublic: sandbox.issuerPublic,
+    holderPublic: sandbox.holderPublic,
+    assetCode: sandbox.assetCode,
+    assetId: sandbox.assetId,
+    createdAt: sandbox.createdAt,
+    lastTxHash: sandbox.lastTxHash,
+    lastAction: sandbox.lastAction,
+  };
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'stellar-canary-watchtower',
+    pollIntervalMs: POLL_INTERVAL_MS,
+    latestLedgers: state.latestLedgers,
+    lastTickAt: state.lastTickAt,
+    watchedCount: state.assets.length,
+    armedSeatsCount: state.seats.filter((s) => s.status === 'armed').length,
+  });
+});
+
+app.get('/api/state', (req, res) => {
+  const network = (req.query.network === 'testnet' ? 'testnet' : 'mainnet') as NetworkId;
+  const assets = state.assets.filter((a) => a.network === network);
+  const snapshots: Record<string, (typeof state.snapshots)[string]> = {};
+  for (const asset of assets) {
+    if (state.snapshots[asset.id]) {
+      snapshots[asset.id] = state.snapshots[asset.id];
+    }
+  }
+  const alerts = state.alerts.filter((al) => al.network === network);
+  const seats = state.seats.filter((s) => s.network === network);
+
+  res.json({
+    network,
+    pollIntervalMs: POLL_INTERVAL_MS,
+    latestLedger: state.latestLedgers[network],
+    lastTickAt: state.lastTickAt[network],
+    assets,
+    snapshots,
+    alerts,
+    seats,
+    sandbox: network === 'testnet' ? sanitizeSandbox(state.sandbox) : null,
+  });
+});
+
+app.get('/api/assets/:id/history', (req, res) => {
+  const id = decodeURIComponent(req.params.id);
+  const asset = state.assets.find((a) => a.id === id);
+  if (!asset) {
+    res.status(404).json({ error: 'Asset not found' });
+    return;
+  }
+  res.json({
+    asset,
+    latest: state.snapshots[id] || null,
+    history: state.history[id] || [],
+    alerts: state.alerts.filter((al) => al.assetId === id),
+  });
+});
+
+app.post('/api/assets', async (req, res) => {
+  try {
+    const network: NetworkId = req.body.network === 'testnet' ? 'testnet' : 'mainnet';
+    const code = String(req.body.code || '').trim();
+    const issuer = String(req.body.issuer || '').trim();
+    const label = String(req.body.label || `${code} Issuer`).trim();
+
+    if (!code || !/^G[A-Z2-7]{55}$/.test(issuer)) {
+      res.status(400).json({ error: 'Valid Stellar asset code and G... issuer address required' });
+      return;
+    }
+
+    const id = `${network}:${code}:${issuer}`;
+    const existing = state.assets.find((a) => a.id === id);
+    if (existing) {
+      res.json({ asset: existing, snapshot: state.snapshots[id] || null });
+      return;
+    }
+
+    const newAsset: WatchedAsset = {
+      id,
+      network,
+      code,
+      issuer,
+      label,
+      addedAt: new Date().toISOString(),
+    };
+    state.assets.unshift(newAsset);
+
+    const ledger = await fetchLatestLedger(network).catch(() => state.latestLedgers[network]);
+    const snapshot = await fetchAssetSnapshot(newAsset, ledger, 0);
+    state.snapshots[id] = snapshot;
+    state.history[id] = [snapshot];
+    saveState(state);
+
+    res.status(201).json({ asset: newAsset, snapshot });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to add asset' });
+  }
+});
+
+app.delete('/api/assets/:id', (req, res) => {
+  const id = decodeURIComponent(req.params.id);
+  state.assets = state.assets.filter((a) => a.id !== id);
+  delete state.snapshots[id];
+  delete state.history[id];
+  saveState(state);
+  res.json({ ok: true });
+});
+
+app.post('/api/seats', async (req, res) => {
+  try {
+    const network: NetworkId = req.body.network === 'testnet' ? 'testnet' : 'mainnet';
+    const owner = String(req.body.owner || '').trim();
+    const assetId = String(req.body.assetId || '').trim();
+    const exitAsset: 'USDC' | 'XLM' = req.body.exitAsset === 'XLM' ? 'XLM' : 'USDC';
+    const amount = String(req.body.amount || '100').trim();
+    const minExitAmount = String(req.body.minExitAmount || '90').trim();
+    const triggerMask = Number(req.body.triggerMask ?? (TRIGGER_FLAG_TOGGLE | TRIGGER_SIGNER_CHANGE));
+    const minSeverity = Number(req.body.minSeverity ?? 70);
+
+    if (!/^G[A-Z2-7]{55}$/.test(owner)) {
+      res.status(400).json({ error: 'Valid Stellar owner public key (G...) required' });
+      return;
+    }
+
+    const asset = state.assets.find((a) => a.id === assetId && a.network === network);
+    if (!asset) {
+      res.status(404).json({ error: 'Watched asset not found on selected network' });
+      return;
+    }
+    if (!Number.isFinite(triggerMask) || triggerMask <= 0) {
+      res.status(400).json({ error: 'Select at least one trigger condition' });
+      return;
+    }
+
+    const unsignedXdr = await buildUnsignedEscapeXdr({
+      network,
+      owner,
+      watchedCode: asset.code,
+      watchedIssuer: asset.issuer,
+      exitAsset,
+      amount,
+      minExitAmount,
+    });
+
+    const seat: EjectorSeat = {
+      id: `seat_${crypto.randomUUID().slice(0, 8)}`,
+      network,
+      owner,
+      assetId: asset.id,
+      watchedCode: asset.code,
+      watchedIssuer: asset.issuer,
+      exitAsset,
+      amount,
+      minExitAmount,
+      triggerMask,
+      minSeverity,
+      status: 'armed',
+      unsignedXdr,
+      sorobanCallParams: {
+        method: 'arm_seat',
+        watchedCode: asset.code,
+        exitAsset,
+        maxAmount: amount,
+        minExitAmount,
+        triggerMask,
+        minSeverity,
+      },
+      createdAt: new Date().toISOString(),
+    };
+
+    state.seats.unshift(seat);
+    saveState(state);
+    watchdog.broadcast('seat_armed', seat);
+
+    res.status(201).json({ seat });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to arm seat' });
+  }
+});
+
+app.post('/api/seats/:id/disarm', (req, res) => {
+  const seat = state.seats.find((s) => s.id === req.params.id);
+  if (!seat) {
+    res.status(404).json({ error: 'Seat not found' });
+    return;
+  }
+  seat.status = 'disarmed';
+  saveState(state);
+  res.json({ seat });
+});
+
+app.post('/api/seats/:id/manual-eject', async (req, res) => {
+  const seat = state.seats.find((s) => s.id === req.params.id);
+  if (!seat) {
+    res.status(404).json({ error: 'Seat not found' });
+    return;
+  }
+  if (seat.status !== 'armed') {
+    res.status(400).json({ error: `Seat is already ${seat.status}` });
+    return;
+  }
+  const exec = await executeLiveTestnetEscape(state, seat);
+  seat.status = 'triggered';
+  seat.triggeredAt = new Date().toISOString();
+  seat.executionTxHash = exec.txHash;
+  seat.executionNote = `Manual Eject: ${exec.note}`;
+  saveState(state);
+  watchdog.broadcast('seat_triggered', seat);
+  res.json({ seat });
+});
+
+app.post('/api/simulate-incident', async (req, res) => {
+  const assetId = String(req.body.assetId || '').trim();
+  const triggerType = String(req.body.triggerType || 'FLAG_TOGGLE') as TriggerType;
+
+  const asset = state.assets.find((a) => a.id === assetId);
+  if (!asset) {
+    res.status(404).json({ error: 'Asset not found' });
+    return;
+  }
+
+  const triggerMap: Record<
+    TriggerType,
+    { mask: number; severity: number; title: string; details: string }
+  > = {
+    FLAG_TOGGLE: {
+      mask: TRIGGER_FLAG_TOGGLE,
+      severity: 95,
+      title: `${asset.code}: [DRILL] AUTH_CLAWBACK_ENABLED Activated`,
+      details: 'Simulated protocol flag toggle: issuer enabled clawback & freeze authority.',
+    },
+    SIGNER_CHANGE: {
+      mask: TRIGGER_SIGNER_CHANGE,
+      severity: 90,
+      title: `${asset.code}: [DRILL] Unrecognized Multisig Signer Added`,
+      details: 'Simulated signer rotation: new unknown ed25519 key added with weight 10.',
+    },
+    TOML_TAMPER: {
+      mask: TRIGGER_TOML_TAMPER,
+      severity: 85,
+      title: `${asset.code}: [DRILL] stellar.toml SHA-256 Mismatch`,
+      details: 'Simulated manifest tamper: /.well-known/stellar.toml hash changed unexpectedly.',
+    },
+    SUPPLY_SPIKE: {
+      mask: TRIGGER_SUPPLY_SPIKE,
+      severity: 82,
+      title: `${asset.code}: [DRILL] Unbacked Supply Mint (+240%)`,
+      details: 'Simulated supply spike: circulating supply jumped abruptly in 1 ledger.',
+    },
+    CRITICAL_SCORE: {
+      mask: TRIGGER_CRITICAL_SCORE,
+      severity: 92,
+      title: `${asset.code}: [DRILL] Trust Score Critical Drop`,
+      details: 'Simulated critical composite score drop below 40/100.',
+    },
+  };
+
+  const spec = triggerMap[triggerType] || triggerMap.FLAG_TOGGLE;
+  const ledger = state.latestLedgers[asset.network] || 0;
+
+  const alert: CanaryAlert = {
+    id: `alt_${crypto.randomUUID().slice(0, 8)}`,
+    assetId: asset.id,
+    network: asset.network,
+    code: asset.code,
+    issuer: asset.issuer,
+    triggerType,
+    triggerMask: spec.mask,
+    severity: spec.severity,
+    title: spec.title,
+    details: spec.details,
+    evidenceHash: sha256Hex({ assetId: asset.id, triggerType, ts: Date.now() }),
+    ledgerSequence: ledger,
+    createdAt: new Date().toISOString(),
+    simulated: true,
+  };
+
+  state.alerts.unshift(alert);
+  state.alerts = state.alerts.slice(0, 100);
+
+  // Recompute snapshot risk score with the new alert
+  const snap = state.snapshots[asset.id];
+  if (snap) {
+    if (triggerType === 'FLAG_TOGGLE') {
+      snap.flags.authClawbackEnabled = true;
+      snap.flags.authRevocable = true;
+    }
+    const recentCount = state.alerts.filter((al) => al.assetId === asset.id).length;
+    snap.risk = computeRiskBreakdown(snap, recentCount);
+  }
+
+  const triggeredSeats = await evaluateSeatsForAlert(state, alert);
+  saveState(state);
+
+  watchdog.broadcast('alert', alert);
+  if (snap) {
+    watchdog.broadcast('snapshot', snap);
+  }
+  for (const seat of triggeredSeats) {
+    watchdog.broadcast('seat_triggered', seat);
+  }
+
+  res.json({ alert, triggeredSeats });
+});
+
+app.post('/api/testnet/sandbox/create', async (_req, res) => {
+  try {
+    const created = await createTestnetSandbox(state);
+    saveState(state);
+    await watchdog.pollNetwork('testnet');
+    res.status(201).json({
+      sandbox: sanitizeSandbox(state.sandbox),
+      ...created,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to create Testnet sandbox',
+    });
+  }
+});
+
+app.post('/api/testnet/sandbox/mutate', async (req, res) => {
+  try {
+    const action = req.body.action as 'enable_clawback' | 'rotate_signer' | 'mint_spike';
+    if (!['enable_clawback', 'rotate_signer', 'mint_spike'].includes(action)) {
+      res.status(400).json({ error: 'Invalid mutation action' });
+      return;
+    }
+    const result = await mutateTestnetSandbox(state, action);
+    saveState(state);
+    // Immediately poll Testnet Horizon so the real on-chain mutation is caught right away
+    await watchdog.pollNetwork('testnet');
+    res.json({
+      ...result,
+      sandbox: sanitizeSandbox(state.sandbox),
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to mutate Testnet sandbox',
+    });
+  }
+});
+
+app.get('/api/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+  watchdog.addClient(res);
+
+  req.on('close', () => {
+    watchdog.removeClient(res);
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`[Stellar Canary Watchtower] Listening on http://localhost:${PORT}`);
+  watchdog.start();
+});
