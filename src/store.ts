@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -104,11 +105,22 @@ export function loadState(): StoreState {
   }
 }
 
-export function saveState(state: StoreState): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+export function sanitizeStateForDisk(state: StoreState): StoreState {
+  if (!state.sandbox) return state;
+  const { issuerSecret: _i, holderSecret: _h, ...safeSandbox } = state.sandbox;
+  return {
+    ...state,
+    sandbox: safeSandbox,
+  };
+}
+
+export function saveState(state: StoreState, targetFile = STATE_FILE): void {
+  const dir = path.dirname(targetFile);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
-  const tmpFile = `${STATE_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf-8');
-  fs.renameSync(tmpFile, STATE_FILE);
+  const safeState = sanitizeStateForDisk(state);
+  const tmpFile = `${targetFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(safeState, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, targetFile);
 }

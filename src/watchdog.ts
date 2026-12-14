@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { diffSnapshots } from './analyzer.js';
 import { evaluateSeatsForAlert } from './ejector.js';
 import { fetchAssetSnapshot, fetchLatestLedger } from './horizon.js';
+import { notifyAlert } from './notifier.js';
 import { saveState } from './store.js';
 import { AssetSnapshot, CanaryAlert, EjectorSeat, NetworkId, StoreState } from './types.js';
 
@@ -133,6 +134,7 @@ export class WatchdogEngine {
 
       for (const alert of newAlerts) {
         this.broadcast('alert', alert);
+        void notifyAlert(alert);
       }
       for (const seat of triggeredSeats) {
         this.broadcast('seat_triggered', seat);

@@ -39,6 +39,27 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+function requireApiKey(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const expectedKey = process.env.API_KEY?.trim();
+  if (!expectedKey || req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+  const headerKey = req.header('x-api-key')?.trim();
+  const bearer = req.header('authorization')?.replace(/^Bearer\s+/i, '').trim();
+  if (headerKey === expectedKey || bearer === expectedKey) {
+    next();
+    return;
+  }
+  res.status(401).json({ error: 'Unauthorized: invalid or missing API key' });
+}
+
+app.use('/api', requireApiKey);
+
 function sanitizeSandbox(sandbox: typeof state.sandbox) {
   if (!sandbox) return null;
   return {
