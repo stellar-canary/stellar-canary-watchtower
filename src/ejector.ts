@@ -8,6 +8,7 @@ import {
   TransactionBuilder,
 } from '@stellar/stellar-sdk';
 import { HORIZON_URLS } from './horizon.js';
+import { publishAlertOnChain, triggerEjectOnChain } from './soroban.js';
 import { CanaryAlert, EjectorSeat, NetworkId, StoreState } from './types.js';
 
 const MAINNET_USDC_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
@@ -46,6 +47,25 @@ export async function buildUnsignedEscapeXdr(params: {
   const sendAsset = new Asset(watchedCode, watchedIssuer);
   const destAsset = resolveExitAsset(network, exitAsset);
 
+  // Discover SDEX liquidity path if available (falls back to direct [] path)
+  let discoveredPath: Asset[] = [];
+  try {
+    const pathResult = await server
+      .strictSendPaths(sendAsset, amount, [destAsset])
+      .limit(1)
+      .call();
+    const first = pathResult.records[0];
+    if (first?.path) {
+      discoveredPath = first.path.map((p) =>
+        p.asset_type === 'native'
+          ? Asset.native()
+          : new Asset(p.asset_code!, p.asset_issuer!)
+      );
+    }
+  } catch {
+    discoveredPath = [];
+  }
+
   const tx = new TransactionBuilder(account, {
     fee: BASE_FEE,
     networkPassphrase,
@@ -57,7 +77,7 @@ export async function buildUnsignedEscapeXdr(params: {
         destination: owner,
         destAsset,
         destMin: minExitAmount,
-        path: [],
+        path: discoveredPath,
       })
     )
     .setTimeout(0)
@@ -129,6 +149,13 @@ export async function evaluateSeatsForAlert(
 ): Promise<EjectorSeat[]> {
   const triggered: EjectorSeat[] = [];
 
+  if (!alert.simulated && !alert.onChainTxHash) {
+    const txHash = await publishAlertOnChain(alert);
+    if (txHash) {
+      alert.onChainTxHash = txHash;
+    }
+  }
+
   for (const seat of state.seats) {
     if (seat.status !== 'armed') continue;
     if (seat.assetId !== alert.assetId) continue;
@@ -137,7 +164,16 @@ export async function evaluateSeatsForAlert(
     const severityMatches = alert.severity >= seat.minSeverity;
 
     if (maskMatches && severityMatches) {
-      const exec = await executeLiveTestnetEscape(state, seat);
+      const isSandboxSeat = Boolean(
+        state.sandbox?.active &&
+          state.sandbox.holderSecret &&
+          seat.network === 'testnet' &&
+          seat.owner === state.sandbox.holderPublic &&
+          seat.watchedIssuer === state.sandbox.issuerPublic
+      );
+      const exec = isSandboxSeat
+        ? await executeLiveTestnetEscape(state, seat)
+        : await triggerEjectOnChain(seat);
       seat.status = 'triggered';
       seat.triggeredAt = new Date().toISOString();
       seat.triggeredByAlertId = alert.id;

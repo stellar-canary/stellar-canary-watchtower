@@ -9,6 +9,12 @@ import {
 } from './ejector.js';
 import { fetchAssetSnapshot, fetchLatestLedger } from './horizon.js';
 import { loadState, saveState } from './store.js';
+import {
+  buildSacApproveXdr,
+  buildSorobanArmSeatXdr,
+  getSorobanStatus,
+  submitSignedXdr,
+} from './soroban.js';
 import { createTestnetSandbox, mutateTestnetSandbox } from './testnetSandbox.js';
 import {
   CanaryAlert,
@@ -56,6 +62,10 @@ app.get('/api/health', (_req, res) => {
     lastTickAt: state.lastTickAt,
     watchedCount: state.assets.length,
     armedSeatsCount: state.seats.filter((s) => s.status === 'armed').length,
+    soroban: {
+      mainnet: getSorobanStatus('mainnet'),
+      testnet: getSorobanStatus('testnet'),
+    },
   });
 });
 
@@ -80,6 +90,7 @@ app.get('/api/state', (req, res) => {
     snapshots,
     alerts,
     seats,
+    soroban: getSorobanStatus(network),
     sandbox: network === 'testnet' ? sanitizeSandbox(state.sandbox) : null,
   });
 });
@@ -180,15 +191,35 @@ app.post('/api/seats', async (req, res) => {
       return;
     }
 
-    const unsignedXdr = await buildUnsignedEscapeXdr({
-      network,
-      owner,
-      watchedCode: asset.code,
-      watchedIssuer: asset.issuer,
-      exitAsset,
-      amount,
-      minExitAmount,
-    });
+    const [unsignedXdr, sorobanArmXdr, sacApproveXdr] = await Promise.all([
+      buildUnsignedEscapeXdr({
+        network,
+        owner,
+        watchedCode: asset.code,
+        watchedIssuer: asset.issuer,
+        exitAsset,
+        amount,
+        minExitAmount,
+      }),
+      buildSorobanArmSeatXdr({
+        network,
+        owner,
+        watchedCode: asset.code,
+        watchedIssuer: asset.issuer,
+        exitAsset,
+        amount,
+        minExitAmount,
+        triggerMask,
+        minSeverity,
+      }).catch(() => undefined),
+      buildSacApproveXdr({
+        network,
+        owner,
+        watchedCode: asset.code,
+        watchedIssuer: asset.issuer,
+        amount,
+      }).catch(() => undefined),
+    ]);
 
     const seat: EjectorSeat = {
       id: `seat_${crypto.randomUUID().slice(0, 8)}`,
@@ -204,6 +235,8 @@ app.post('/api/seats', async (req, res) => {
       minSeverity,
       status: 'armed',
       unsignedXdr,
+      sorobanArmXdr,
+      sacApproveXdr,
       sorobanCallParams: {
         method: 'arm_seat',
         watchedCode: asset.code,
@@ -383,6 +416,44 @@ app.post('/api/testnet/sandbox/mutate', async (req, res) => {
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to mutate Testnet sandbox',
+    });
+  }
+});
+
+app.post('/api/tx/submit', async (req, res) => {
+  try {
+    const network: NetworkId = req.body.network === 'testnet' ? 'testnet' : 'mainnet';
+    const signedXdr = String(req.body.signedXdr || '').trim();
+    const target: 'horizon' | 'soroban' = req.body.target === 'soroban' ? 'soroban' : 'horizon';
+    const seatId = req.body.seatId ? String(req.body.seatId).trim() : undefined;
+
+    if (!signedXdr) {
+      res.status(400).json({ error: 'signedXdr is required' });
+      return;
+    }
+
+    const result = await submitSignedXdr(network, signedXdr, target);
+
+    if (seatId) {
+      const seat = state.seats.find((s) => s.id === seatId);
+      if (seat) {
+        if (target === 'soroban') {
+          seat.onChainSeatTxHash = result.hash;
+        } else {
+          seat.status = 'triggered';
+          seat.triggeredAt = new Date().toISOString();
+          seat.executionTxHash = result.hash;
+          seat.executionNote = 'User-signed SDEX escape XDR broadcast';
+          watchdog.broadcast('seat_triggered', seat);
+        }
+        saveState(state);
+      }
+    }
+
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Transaction submission failed',
     });
   }
 });

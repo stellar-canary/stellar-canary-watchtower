@@ -99,6 +99,7 @@ export interface CanaryAlert {
   ledgerSequence: number;
   createdAt: string;
   simulated: boolean;
+  onChainTxHash?: string;
 }
 
 export type SeatStatus = 'armed' | 'triggered' | 'disarmed';
@@ -117,6 +118,9 @@ export interface EjectorSeat {
   minSeverity: number;
   status: SeatStatus;
   unsignedXdr: string;
+  sorobanArmXdr?: string;
+  sacApproveXdr?: string;
+  onChainSeatTxHash?: string;
   sorobanCallParams: {
     method: 'arm_seat';
     watchedCode: string;
@@ -155,4 +159,12 @@ export interface StoreState {
   latestLedgers: Record<NetworkId, number>;
   lastTickAt: Record<NetworkId, string | null>;
   sandbox: TestnetSandboxState | null;
+}
+
+export interface SorobanStatus {
+  configured: boolean;
+  contractId: string | null;
+  rpcUrl: string;
+  watchtowerConfigured: boolean;
+  fillerConfigured: boolean;
 }
