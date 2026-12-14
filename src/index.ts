@@ -106,8 +106,8 @@ app.post('/api/assets', async (req, res) => {
     const issuer = String(req.body.issuer || '').trim();
     const label = String(req.body.label || `${code} Issuer`).trim();
 
-    if (!code || !/^G[A-Z2-7]{55}$/.test(issuer)) {
-      res.status(400).json({ error: 'Valid Stellar asset code and G... issuer address required' });
+    if (!/^[A-Za-z0-9]{1,12}$/.test(code) || !/^G[A-Z2-7]{55}$/.test(issuer)) {
+      res.status(400).json({ error: 'Valid Stellar asset code (1-12 chars) and G... issuer address required' });
       return;
     }
 
@@ -126,10 +126,15 @@ app.post('/api/assets', async (req, res) => {
       label,
       addedAt: new Date().toISOString(),
     };
-    state.assets.unshift(newAsset);
 
     const ledger = await fetchLatestLedger(network).catch(() => state.latestLedgers[network]);
     const snapshot = await fetchAssetSnapshot(newAsset, ledger, 0);
+    if (snapshot.fetchError?.includes('HTTP 404')) {
+      res.status(404).json({ error: `Issuer account ${issuer} not found on ${network}` });
+      return;
+    }
+
+    state.assets.unshift(newAsset);
     state.snapshots[id] = snapshot;
     state.history[id] = [snapshot];
     saveState(state);

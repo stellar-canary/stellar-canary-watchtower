@@ -8,8 +8,34 @@ export const HORIZON_URLS: Record<NetworkId, string> = {
 };
 
 const FETCH_TIMEOUT_MS = 9000;
+const TOML_CACHE_TTL_MS = 30_000;
+const BACKOFF_DURATION_MS = 15_000;
 
-async function fetchJsonWithTimeout<T>(url: string): Promise<T> {
+const tomlCache = new Map<string, { fetchedAt: number; status: TomlStatus }>();
+const networkBackoffUntil: Record<string, number> = {};
+
+export function getSellingAssetType(code: string): 'credit_alphanum4' | 'credit_alphanum12' {
+  return code.length <= 4 ? 'credit_alphanum4' : 'credit_alphanum12';
+}
+
+export function parseTomlAssetListed(tomlText: string, code: string, issuer: string): boolean {
+  const blocks = tomlText.split(/\[\[CURRENCIES\]\]/i).slice(1);
+  for (const block of blocks) {
+    // Stop at next TOML table header if present
+    const section = block.split(/\n\s*\[/)[0];
+    const codeMatch = section.match(/^\s*code\s*=\s*["']([^"']+)["']/m);
+    const issuerMatch = section.match(/^\s*issuer\s*=\s*["']([^"']+)["']/m);
+    if (codeMatch?.[1]?.trim() === code && issuerMatch?.[1]?.trim() === issuer) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function fetchJsonWithTimeout<T>(url: string, network?: NetworkId): Promise<T> {
+  if (network && (networkBackoffUntil[network] || 0) > Date.now()) {
+    throw new Error(`Horizon backoff active for ${network}`);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
@@ -17,6 +43,12 @@ async function fetchJsonWithTimeout<T>(url: string): Promise<T> {
       signal: controller.signal,
       headers: { Accept: 'application/json' },
     });
+    if (res.status === 429 || res.status >= 500) {
+      if (network) {
+        networkBackoffUntil[network] = Date.now() + BACKOFF_DURATION_MS;
+      }
+      throw new Error(`HTTP ${res.status} from ${url}`);
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} from ${url}`);
     }
@@ -26,17 +58,28 @@ async function fetchJsonWithTimeout<T>(url: string): Promise<T> {
   }
 }
 
-async function fetchTomlStatus(domain: string, code: string, issuer: string): Promise<TomlStatus> {
+async function fetchTomlStatus(
+  domain: string,
+  code: string,
+  issuer: string,
+  forceRefresh = false
+): Promise<TomlStatus> {
   if (!domain) {
     return { domain: '', url: null, reachable: false, sha256: null, assetListed: false };
   }
+  const cacheKey = `${domain}:${code}:${issuer}`;
+  const cached = tomlCache.get(cacheKey);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < TOML_CACHE_TTL_MS) {
+    return cached.status;
+  }
+
   const url = `https://${domain}/.well-known/stellar.toml`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) {
-      return {
+      const status: TomlStatus = {
         domain,
         url,
         reachable: false,
@@ -44,13 +87,17 @@ async function fetchTomlStatus(domain: string, code: string, issuer: string): Pr
         assetListed: false,
         error: `HTTP ${res.status}`,
       };
+      tomlCache.set(cacheKey, { fetchedAt: Date.now(), status });
+      return status;
     }
     const text = await res.text();
     const sha256 = crypto.createHash('sha256').update(text).digest('hex');
-    const assetListed = text.includes(code) && text.includes(issuer);
-    return { domain, url, reachable: true, sha256, assetListed };
+    const assetListed = parseTomlAssetListed(text, code, issuer);
+    const status: TomlStatus = { domain, url, reachable: true, sha256, assetListed };
+    tomlCache.set(cacheKey, { fetchedAt: Date.now(), status });
+    return status;
   } catch (err) {
-    return {
+    const status: TomlStatus = {
       domain,
       url,
       reachable: false,
@@ -58,6 +105,8 @@ async function fetchTomlStatus(domain: string, code: string, issuer: string): Pr
       assetListed: false,
       error: err instanceof Error ? err.message : 'Fetch failed',
     };
+    tomlCache.set(cacheKey, { fetchedAt: Date.now(), status });
+    return status;
   } finally {
     clearTimeout(timer);
   }
@@ -67,7 +116,7 @@ export async function fetchLatestLedger(network: NetworkId): Promise<number> {
   const base = HORIZON_URLS[network];
   const data = await fetchJsonWithTimeout<{
     _embedded: { records: Array<{ sequence: number }> };
-  }>(`${base}/ledgers?order=desc&limit=1`);
+  }>(`${base}/ledgers?order=desc&limit=1`, network);
   return data._embedded.records[0]?.sequence ?? 0;
 }
 
@@ -118,13 +167,16 @@ export async function fetchAssetSnapshot(
   const now = new Date().toISOString();
 
   try {
+    const sellingAssetType = getSellingAssetType(asset.code);
     const [account, assetResp, orderbook] = await Promise.all([
-      fetchJsonWithTimeout<HorizonAccountResponse>(`${base}/accounts/${asset.issuer}`),
+      fetchJsonWithTimeout<HorizonAccountResponse>(`${base}/accounts/${asset.issuer}`, asset.network),
       fetchJsonWithTimeout<HorizonAssetsResponse>(
-        `${base}/assets?asset_code=${encodeURIComponent(asset.code)}&asset_issuer=${encodeURIComponent(asset.issuer)}`
+        `${base}/assets?asset_code=${encodeURIComponent(asset.code)}&asset_issuer=${encodeURIComponent(asset.issuer)}`,
+        asset.network
       ).catch(() => ({ _embedded: { records: [] } })),
       fetchJsonWithTimeout<HorizonOrderbookResponse>(
-        `${base}/order_book?selling_asset_type=credit_alphanum4&selling_asset_code=${encodeURIComponent(asset.code)}&selling_asset_issuer=${encodeURIComponent(asset.issuer)}&buying_asset_type=native&limit=5`
+        `${base}/order_book?selling_asset_type=${sellingAssetType}&selling_asset_code=${encodeURIComponent(asset.code)}&selling_asset_issuer=${encodeURIComponent(asset.issuer)}&buying_asset_type=native&limit=5`,
+        asset.network
       ).catch(() => ({ bids: [] })),
     ]);
 
