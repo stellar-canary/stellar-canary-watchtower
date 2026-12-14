@@ -1,6 +1,8 @@
 # stellar-canary-watchtower
 
-Real-time 5-second **Stellar Horizon Watchtower**, deterministic **Trust Score & Diff Engine**, non-custodial **SDEX XDR Builder**, **SSE Event Stream**, and **Testnet Live-Fire Sandbox**.
+[![CI](https://github.com/stellar-canary/stellar-canary-watchtower/actions/workflows/ci.yml/badge.svg)](https://github.com/stellar-canary/stellar-canary-watchtower/actions/workflows/ci.yml)
+
+Real-time 5-second **Stellar Horizon Watchtower**, deterministic **Trust Score & Diff Engine**, **Soroban RPC Relayer & XDR Builder**, **SDEX Path-Payment Builder**, **SSE Event Stream**, and **Testnet Live-Fire Sandbox**.
 
 ---
 
@@ -8,13 +10,15 @@ Real-time 5-second **Stellar Horizon Watchtower**, deterministic **Trust Score &
 
 | File | Responsibility |
 |---|---|
-| [`src/index.ts`](./src/index.ts) | Express HTTP server (`PORT=4001`) exposing REST & SSE endpoints |
-| [`src/watchdog.ts`](./src/watchdog.ts) | 5-second polling loop (`POLL_INTERVAL_MS = 5000`) with overlap guard & SSE broadcaster |
-| [`src/horizon.ts`](./src/horizon.ts) | Horizon Mainnet & Testnet client (9s timeout) + `stellar.toml` SHA-256 fetcher |
-| [`src/analyzer.ts`](./src/analyzer.ts) | Trust Score calculator (`0–100`, `A+`–`F`) and snapshot diff detector |
-| [`src/ejector.ts`](./src/ejector.ts) | Unsigned Stellar `pathPaymentStrictSend` XDR builder & alert-to-seat evaluator |
+| [`src/index.ts`](./src/index.ts) | Express HTTP server (`PORT=4001`) exposing REST, SSE, and optional `API_KEY` auth |
+| [`src/watchdog.ts`](./src/watchdog.ts) | 5-second polling loop (`POLL_INTERVAL_MS = 5000`) with 24h alert windowing, deduplication & SSE broadcaster |
+| [`src/horizon.ts`](./src/horizon.ts) | Horizon client (`credit_alphanum4`/`12` orderbooks, 429/5xx backoff) + cached `stellar.toml` `[[CURRENCIES]]` parser |
+| [`src/analyzer.ts`](./src/analyzer.ts) | Trust Score calculator (`0–100`, `A+`–`F`) and diff detector (flags, signers, TOML takedowns/delisting, rolling supply spikes) |
+| [`src/soroban.ts`](./src/soroban.ts) | Soroban RPC client (`sac.approve`, `arm_seat`, `publish_alert`, `trigger_eject`, `submitSignedXdr`) |
+| [`src/ejector.ts`](./src/ejector.ts) | Unsigned SDEX `pathPaymentStrictSend` XDR builder (with `/paths/strict-send` discovery) & alert-to-seat evaluator |
+| [`src/notifier.ts`](./src/notifier.ts) | Webhook alert dispatcher (`ALERT_WEBHOOK_URL` & `DISCORD_WEBHOOK_URL`) |
 | [`src/testnetSandbox.ts`](./src/testnetSandbox.ts) | Friendbot-funded Testnet sandbox (`CNRY` mint, SDEX liquidity, real `setOptions` mutations) |
-| [`src/store.ts`](./src/store.ts) | Atomic JSON state persistence (`data/state.json`) & pre-seeded Mainnet/Testnet assets |
+| [`src/store.ts`](./src/store.ts) | Atomic, secret-free JSON state persistence (`data/state.json`) & pre-seeded Mainnet/Testnet assets |
 | [`src/types.ts`](./src/types.ts) | Shared TypeScript interfaces and trigger bitmask constants |
 
 ---
@@ -37,10 +41,11 @@ Real-time 5-second **Stellar Horizon Watchtower**, deterministic **Trust Score &
 - `POST /api/assets` — `{ network, code, issuer, label? }` — Tracks any Stellar asset and polls Horizon immediately.
 - `DELETE /api/assets/:id` — Removes a watched asset.
 
-### Non-Custodial Ejector Seats
-- `POST /api/seats` — `{ network, owner, assetId, exitAsset, amount, minExitAmount, triggerMask, minSeverity }` — Arms a seat and returns a real unsigned Stellar XDR.
+### Non-Custodial Ejector Seats & Transaction Submission
+- `POST /api/seats` — `{ network, owner, assetId, exitAsset, amount, minExitAmount, triggerMask, minSeverity }` — Arms a seat and returns unsigned SDEX `pathPaymentStrictSend` XDR plus `sacApproveXdr` and `sorobanArmXdr` when a Soroban contract ID is configured.
 - `POST /api/seats/:id/disarm` — Disarms an active seat.
 - `POST /api/seats/:id/manual-eject` — Triggers an immediate exit.
+- `POST /api/tx/submit` — `{ network, signedXdr, target?: "horizon" | "soroban", seatId? }` — Broadcasts a user-signed XDR to Horizon or Soroban RPC.
 
 ### Canary Drills & Real Testnet Live-Fire
 - `POST /api/simulate-incident` — `{ assetId, triggerType }` — Injects a labeled drill alert (`FLAG_TOGGLE`, `SIGNER_CHANGE`, `TOML_TAMPER`, `SUPPLY_SPIKE`, `CRITICAL_SCORE`) and evaluates matching seats.
@@ -55,14 +60,22 @@ Real-time 5-second **Stellar Horizon Watchtower**, deterministic **Trust Score &
 ## Commands
 
 ```bash
+cp .env.example .env
 npm install
 npm run dev     # starts Watchtower + API on http://localhost:4001
 npm run build   # compiles TypeScript to dist/
+npm test        # runs unit tests (analyzer, horizon, store)
 npm start       # runs compiled dist/index.js
 ```
 
 ### Environment Variables
+See [`.env.example`](./.env.example) for all options:
 - `PORT` — HTTP server port (defaults to `4001`).
+- `API_KEY` — Optional API key required on `POST`/`DELETE` routes via `x-api-key` or `Authorization: Bearer`.
+- `SOROBAN_RPC_TESTNET` / `SOROBAN_RPC_MAINNET` — Soroban RPC endpoints.
+- `EJECTOR_CONTRACT_TESTNET` / `EJECTOR_CONTRACT_MAINNET` — Deployed `EjectorSeatContract` (`C...`) IDs.
+- `WATCHTOWER_SECRET` / `FILLER_SECRET` — Optional Stellar secret keys for automated `publish_alert` and `trigger_eject` relayer submission.
+- `ALERT_WEBHOOK_URL` / `DISCORD_WEBHOOK_URL` — Optional webhook endpoints for real-time alert notifications.
 
 ---
 
@@ -140,6 +153,6 @@ data: {"id":"alt_4c823d99","code":"USDC","triggerType":"FLAG_TOGGLE","severity":
 
 ## Contributing & License
 
-Pull requests are welcome. Run `npm run build` (`tsc`) to verify type safety before submitting.
+Contributions are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md). Run `npm run build && npm test` before submitting a PR.
 
 Licensed under the [MIT License](./LICENSE).
