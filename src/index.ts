@@ -326,14 +326,12 @@ app.post('/api/simulate-incident', async (req, res) => {
   state.alerts.unshift(alert);
   state.alerts = state.alerts.slice(0, 100);
 
-  // Recompute snapshot risk score with the new alert
+  // Recompute snapshot risk score without mutating real on-chain flags
   const snap = state.snapshots[asset.id];
   if (snap) {
-    if (triggerType === 'FLAG_TOGGLE') {
-      snap.flags.authClawbackEnabled = true;
-      snap.flags.authRevocable = true;
-    }
-    const recentCount = state.alerts.filter((al) => al.assetId === asset.id).length;
+    const recentCount = state.alerts.filter(
+      (al) => al.assetId === asset.id && !al.simulated
+    ).length;
     snap.risk = computeRiskBreakdown(snap, recentCount);
   }
 

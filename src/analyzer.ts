@@ -104,6 +104,15 @@ export function computeRiskBreakdown(
       impact: 0,
       severity: 'ok',
     });
+    if (!snapshot.toml.assetListed) {
+      score -= 8;
+      factors.push({
+        code: 'TOML_ASSET_UNLISTED',
+        label: `Asset ${snapshot.code} not listed in stellar.toml [[CURRENCIES]]`,
+        impact: -8,
+        severity: 'warn',
+      });
+    }
   }
 
   if (recentAlertsCount > 0) {
@@ -135,7 +144,11 @@ export function sha256Hex(payload: unknown): string {
     .digest('hex');
 }
 
-export function diffSnapshots(prev: AssetSnapshot, next: AssetSnapshot): CanaryAlert[] {
+export function diffSnapshots(
+  prev: AssetSnapshot,
+  next: AssetSnapshot,
+  history: AssetSnapshot[] = []
+): CanaryAlert[] {
   const alerts: CanaryAlert[] = [];
   const now = new Date().toISOString();
 
@@ -206,14 +219,23 @@ export function diffSnapshots(prev: AssetSnapshot, next: AssetSnapshot): CanaryA
     });
   }
 
-  // 3. stellar.toml or home_domain tampering
+  // 3. stellar.toml or home_domain tampering (including takedowns & delisting)
   const domainChanged = prev.homeDomain !== next.homeDomain;
   const tomlHashChanged =
     Boolean(prev.toml.sha256) &&
     Boolean(next.toml.sha256) &&
     prev.toml.sha256 !== next.toml.sha256;
+  const tomlTakedown = prev.toml.reachable && !next.toml.reachable;
+  const tomlDelisted = prev.toml.assetListed && next.toml.reachable && !next.toml.assetListed;
 
-  if (domainChanged || tomlHashChanged) {
+  if (domainChanged || tomlHashChanged || tomlTakedown || tomlDelisted) {
+    const details = domainChanged
+      ? `home_domain changed from "${prev.homeDomain}" to "${next.homeDomain}"`
+      : tomlTakedown
+      ? `stellar.toml became unreachable at ${next.homeDomain || prev.homeDomain}`
+      : tomlDelisted
+      ? `Asset ${next.code} was removed from stellar.toml [[CURRENCIES]]`
+      : `stellar.toml SHA-256 changed (${prev.toml.sha256?.slice(0, 12)} -> ${next.toml.sha256?.slice(0, 12)})`;
     alerts.push({
       id: `alt_${crypto.randomUUID().slice(0, 8)}`,
       assetId: next.assetId,
@@ -224,14 +246,16 @@ export function diffSnapshots(prev: AssetSnapshot, next: AssetSnapshot): CanaryA
       triggerMask: TRIGGER_TOML_TAMPER,
       severity: 85,
       title: `${next.code}: stellar.toml / Domain Mutation`,
-      details: domainChanged
-        ? `home_domain changed from "${prev.homeDomain}" to "${next.homeDomain}"`
-        : `stellar.toml SHA-256 changed (${prev.toml.sha256?.slice(0, 12)} -> ${next.toml.sha256?.slice(0, 12)})`,
+      details,
       evidenceHash: sha256Hex({
         prevDomain: prev.homeDomain,
         nextDomain: next.homeDomain,
         prevHash: prev.toml.sha256,
         nextHash: next.toml.sha256,
+        prevReachable: prev.toml.reachable,
+        nextReachable: next.toml.reachable,
+        prevListed: prev.toml.assetListed,
+        nextListed: next.toml.assetListed,
       }),
       ledgerSequence: next.ledgerSequence,
       createdAt: now,
@@ -239,11 +263,20 @@ export function diffSnapshots(prev: AssetSnapshot, next: AssetSnapshot): CanaryA
     });
   }
 
-  // 4. Sudden supply spike (> 15% increase in one 5s window)
+  // 4. Sudden supply spike (> 15% increase in one 5s window OR across rolling history window)
   const prevSupply = Number.parseFloat(prev.supply || '0');
   const nextSupply = Number.parseFloat(next.supply || '0');
-  if (prevSupply > 0 && nextSupply > prevSupply * 1.15) {
-    const pct = (((nextSupply - prevSupply) / prevSupply) * 100).toFixed(1);
+  const validHistory = history.filter((h) => !h.fetchError && Number.parseFloat(h.supply || '0') > 0);
+  const oldestSnap = validHistory.length > 0 ? validHistory[validHistory.length - 1] : null;
+  const oldestSupply = oldestSnap ? Number.parseFloat(oldestSnap.supply || '0') : 0;
+
+  const singleTickSpike = prevSupply > 0 && nextSupply > prevSupply * 1.15;
+  const rollingSpike = !singleTickSpike && oldestSupply > 0 && nextSupply > oldestSupply * 1.15;
+
+  if (singleTickSpike || rollingSpike) {
+    const baseline = singleTickSpike ? prevSupply : oldestSupply;
+    const pct = (((nextSupply - baseline) / baseline) * 100).toFixed(1);
+    const windowLabel = singleTickSpike ? '1 ledger' : `${validHistory.length}-snapshot window`;
     alerts.push({
       id: `alt_${crypto.randomUUID().slice(0, 8)}`,
       assetId: next.assetId,
@@ -254,8 +287,8 @@ export function diffSnapshots(prev: AssetSnapshot, next: AssetSnapshot): CanaryA
       triggerMask: TRIGGER_SUPPLY_SPIKE,
       severity: 80,
       title: `${next.code}: Sudden Supply Mint (+${pct}%)`,
-      details: `Circulating supply jumped from ${prevSupply.toLocaleString()} to ${nextSupply.toLocaleString()} ${next.code}`,
-      evidenceHash: sha256Hex({ prevSupply, nextSupply, ledger: next.ledgerSequence }),
+      details: `Circulating supply jumped from ${baseline.toLocaleString()} to ${nextSupply.toLocaleString()} ${next.code} (${windowLabel})`,
+      evidenceHash: sha256Hex({ baseline, nextSupply, windowLabel }),
       ledgerSequence: next.ledgerSequence,
       createdAt: now,
       simulated: false,

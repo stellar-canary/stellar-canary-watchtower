@@ -78,10 +78,14 @@ export class WatchdogEngine {
       const newAlerts: CanaryAlert[] = [];
       const triggeredSeats: EjectorSeat[] = [];
 
+      const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
       const results = await Promise.all(
         networkAssets.map(async (asset) => {
           const recentAlertsCount = this.state.alerts.filter(
-            (al) => al.assetId === asset.id
+            (al) =>
+              al.assetId === asset.id &&
+              !al.simulated &&
+              Date.parse(al.createdAt) >= cutoffMs
           ).length;
           const nextSnap = await fetchAssetSnapshot(asset, ledger, recentAlertsCount);
           return { asset, nextSnap };
@@ -90,9 +94,17 @@ export class WatchdogEngine {
 
       for (const { asset, nextSnap } of results) {
         const prevSnap = this.state.snapshots[asset.id];
+        const history = this.state.history[asset.id] || [];
         if (prevSnap && !nextSnap.fetchError && !prevSnap.fetchError) {
-          const diffs = diffSnapshots(prevSnap, nextSnap);
+          const diffs = diffSnapshots(prevSnap, nextSnap, history);
           for (const alert of diffs) {
+            const duplicate = this.state.alerts.some(
+              (existing) =>
+                existing.assetId === alert.assetId &&
+                existing.triggerType === alert.triggerType &&
+                existing.evidenceHash === alert.evidenceHash
+            );
+            if (duplicate) continue;
             this.state.alerts.unshift(alert);
             newAlerts.push(alert);
             const triggered = await evaluateSeatsForAlert(this.state, alert);
