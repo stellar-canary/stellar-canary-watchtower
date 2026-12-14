@@ -73,7 +73,7 @@ See [`.env.example`](./.env.example) for all options:
 - `PORT` — HTTP server port (defaults to `4001`).
 - `API_KEY` — Optional API key required on `POST`/`DELETE` routes via `x-api-key` or `Authorization: Bearer`.
 - `SOROBAN_RPC_TESTNET` / `SOROBAN_RPC_MAINNET` — Soroban RPC endpoints.
-- `EJECTOR_CONTRACT_TESTNET` / `EJECTOR_CONTRACT_MAINNET` — Deployed `EjectorSeatContract` (`C...`) IDs.
+- `EJECTOR_CONTRACT_TESTNET` / `EJECTOR_CONTRACT_MAINNET` — Deployed `EjectorSeatContract` (`C...`) IDs (live Testnet contract: `CDCMLNLSOXRVT7M2TXELTPJESYZHLFC2FS3H6Q62USXORWMAHYVJSSJ4`, pre-filled in `.env.example`).
 - `WATCHTOWER_SECRET` / `FILLER_SECRET` — Optional Stellar secret keys for automated `publish_alert` and `trigger_eject` relayer submission.
 - `ALERT_WEBHOOK_URL` / `DISCORD_WEBHOOK_URL` — Optional webhook endpoints for real-time alert notifications.
 
