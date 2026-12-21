@@ -26,6 +26,17 @@ export class WatchdogEngine {
     this.sseClients.delete(res);
   }
 
+  public closeAllClients(): void {
+    for (const client of this.sseClients) {
+      try {
+        client.end();
+      } catch {
+        // Ignore already-closed responses
+      }
+    }
+    this.sseClients.clear();
+  }
+
   public broadcast(event: string, data: unknown): void {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const client of this.sseClients) {

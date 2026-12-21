@@ -22,6 +22,87 @@ export function resolveExitAsset(network: NetworkId, exitAsset: 'USDC' | 'XLM'):
   return new Asset('USDC', issuer);
 }
 
+export function calculateMinExitAmount(estimatedAmount: string, slippageBps: number): string {
+  const est = Number.parseFloat(estimatedAmount);
+  if (!Number.isFinite(est) || est <= 0) {
+    return '0';
+  }
+  const clampedBps = Math.max(0, Math.min(5000, Math.round(slippageBps)));
+  const minVal = est * (1 - clampedBps / 10_000);
+  if (minVal <= 0) {
+    return '0';
+  }
+  return minVal.toFixed(7).replace(/\.?0+$/, '') || '0';
+}
+
+export async function quoteEscapeExit(params: {
+  network: NetworkId;
+  watchedCode: string;
+  watchedIssuer: string;
+  exitAsset: 'USDC' | 'XLM';
+  amount: string;
+  slippageBps?: number;
+}): Promise<{
+  hasLiquidity: boolean;
+  estimatedExitAmount: string;
+  suggestedMinExitAmount: string;
+  pricePerUnit: string;
+  path: string[];
+  slippageBps: number;
+}> {
+  const slippageBps = Math.max(0, Math.min(5000, Math.round(params.slippageBps ?? 300)));
+  const server = new Horizon.Server(HORIZON_URLS[params.network]);
+  const sendAsset = new Asset(params.watchedCode, params.watchedIssuer);
+  const destAsset = resolveExitAsset(params.network, params.exitAsset);
+
+  try {
+    const res = await server
+      .strictSendPaths(sendAsset, params.amount, [destAsset])
+      .limit(1)
+      .call();
+    const first = res.records[0];
+    if (!first || !first.destination_amount) {
+      return {
+        hasLiquidity: false,
+        estimatedExitAmount: '0',
+        suggestedMinExitAmount: '0',
+        pricePerUnit: '0',
+        path: [],
+        slippageBps,
+      };
+    }
+
+    const estNum = Number.parseFloat(first.destination_amount);
+    const inNum = Number.parseFloat(params.amount);
+    const pricePerUnit =
+      Number.isFinite(estNum) && Number.isFinite(inNum) && inNum > 0
+        ? (estNum / inNum).toFixed(7).replace(/\.?0+$/, '')
+        : '0';
+
+    const hopLabels = (first.path || []).map((p) =>
+      p.asset_type === 'native' ? 'XLM' : p.asset_code || 'UNKNOWN'
+    );
+
+    return {
+      hasLiquidity: estNum > 0,
+      estimatedExitAmount: first.destination_amount,
+      suggestedMinExitAmount: calculateMinExitAmount(first.destination_amount, slippageBps),
+      pricePerUnit,
+      path: [params.watchedCode, ...hopLabels, params.exitAsset],
+      slippageBps,
+    };
+  } catch {
+    return {
+      hasLiquidity: false,
+      estimatedExitAmount: '0',
+      suggestedMinExitAmount: '0',
+      pricePerUnit: '0',
+      path: [],
+      slippageBps,
+    };
+  }
+}
+
 export async function buildUnsignedEscapeXdr(params: {
   network: NetworkId;
   owner: string;

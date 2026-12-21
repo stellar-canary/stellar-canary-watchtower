@@ -6,6 +6,7 @@ import {
   buildUnsignedEscapeXdr,
   evaluateSeatsForAlert,
   executeLiveTestnetEscape,
+  quoteEscapeExit,
 } from './ejector.js';
 import { fetchAssetSnapshot, fetchLatestLedger } from './horizon.js';
 import { loadState, saveState } from './store.js';
@@ -122,6 +123,67 @@ app.get('/api/state', (req, res) => {
     soroban: getSorobanStatus(network),
     sandbox: network === 'testnet' ? sanitizeSandbox(state.sandbox) : null,
   });
+});
+
+app.get('/api/quote', async (req, res) => {
+  try {
+    const network: NetworkId = req.query.network === 'testnet' ? 'testnet' : 'mainnet';
+    const assetId = String(req.query.assetId || '').trim();
+    const exitAsset: 'USDC' | 'XLM' = req.query.exitAsset === 'XLM' ? 'XLM' : 'USDC';
+    const amount = String(req.query.amount || '').trim();
+    const slippageBps = req.query.slippageBps ? Number(req.query.slippageBps) : 300;
+
+    if (!isValidPositiveAmount(amount)) {
+      res.status(400).json({ error: 'amount must be a positive number with at most 7 decimals' });
+      return;
+    }
+
+    const asset = state.assets.find((a) => a.id === assetId && a.network === network);
+    if (!asset) {
+      res.status(404).json({ error: 'Watched asset not found on selected network' });
+      return;
+    }
+
+    const quote = await quoteEscapeExit({
+      network,
+      watchedCode: asset.code,
+      watchedIssuer: asset.issuer,
+      exitAsset,
+      amount,
+      slippageBps: Number.isFinite(slippageBps) ? slippageBps : 300,
+    });
+    res.json(quote);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch quote' });
+  }
+});
+
+app.get('/api/alerts', (req, res) => {
+  const networkParam = req.query.network ? String(req.query.network) : undefined;
+  const assetIdParam = req.query.assetId ? String(req.query.assetId) : undefined;
+  const triggerTypeParam = req.query.triggerType ? String(req.query.triggerType) : undefined;
+  const minSeverity = req.query.minSeverity ? Number(req.query.minSeverity) : 0;
+  const includeSimulated = req.query.includeSimulated !== 'false';
+
+  const alerts = state.alerts.filter((al) => {
+    if (networkParam && al.network !== networkParam) return false;
+    if (assetIdParam && al.assetId !== assetIdParam) return false;
+    if (triggerTypeParam && al.triggerType !== triggerTypeParam) return false;
+    if (Number.isFinite(minSeverity) && al.severity < minSeverity) return false;
+    if (!includeSimulated && al.simulated) return false;
+    return true;
+  });
+
+  res.json({ alerts, total: alerts.length });
+});
+
+app.delete('/api/alerts/simulated', (_req, res) => {
+  const before = state.alerts.length;
+  state.alerts = state.alerts.filter((al) => !al.simulated);
+  const removedCount = before - state.alerts.length;
+  saveState(state);
+  watchdog.broadcast('alerts_cleared', { removedCount });
+  res.json({ ok: true, removedCount });
 });
 
 app.get('/api/assets/:id/history', (req, res) => {
@@ -521,7 +583,20 @@ app.get('/api/stream', (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`[Stellar Canary Watchtower] Listening on http://localhost:${PORT}`);
   watchdog.start();
 });
+
+function shutdown(signal: string): void {
+  console.log(`[Stellar Canary Watchtower] Received ${signal}, shutting down cleanly...`);
+  watchdog.stop();
+  watchdog.closeAllClients();
+  saveState(state);
+  server.close(() => {
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
