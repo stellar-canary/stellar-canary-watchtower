@@ -28,6 +28,14 @@ import {
   TriggerType,
   WatchedAsset,
 } from './types.js';
+import {
+  isValidAssetCode,
+  isValidPositiveAmount,
+  isValidSeverity,
+  isValidStellarPublicKey,
+  isValidTriggerMask,
+  isValidTriggerType,
+} from './validation.js';
 import { POLL_INTERVAL_MS, WatchdogEngine } from './watchdog.js';
 
 const PORT = Number(process.env.PORT || 4001);
@@ -138,7 +146,7 @@ app.post('/api/assets', async (req, res) => {
     const issuer = String(req.body.issuer || '').trim();
     const label = String(req.body.label || `${code} Issuer`).trim();
 
-    if (!/^[A-Za-z0-9]{1,12}$/.test(code) || !/^G[A-Z2-7]{55}$/.test(issuer)) {
+    if (!isValidAssetCode(code) || !isValidStellarPublicKey(issuer)) {
       res.status(400).json({ error: 'Valid Stellar asset code (1-12 chars) and G... issuer address required' });
       return;
     }
@@ -179,6 +187,11 @@ app.post('/api/assets', async (req, res) => {
 
 app.delete('/api/assets/:id', (req, res) => {
   const id = decodeURIComponent(req.params.id);
+  const exists = state.assets.some((a) => a.id === id);
+  if (!exists) {
+    res.status(404).json({ error: 'Asset not found' });
+    return;
+  }
   state.assets = state.assets.filter((a) => a.id !== id);
   delete state.snapshots[id];
   delete state.history[id];
@@ -197,7 +210,7 @@ app.post('/api/seats', async (req, res) => {
     const triggerMask = Number(req.body.triggerMask ?? (TRIGGER_FLAG_TOGGLE | TRIGGER_SIGNER_CHANGE));
     const minSeverity = Number(req.body.minSeverity ?? 70);
 
-    if (!/^G[A-Z2-7]{55}$/.test(owner)) {
+    if (!isValidStellarPublicKey(owner)) {
       res.status(400).json({ error: 'Valid Stellar owner public key (G...) required' });
       return;
     }
@@ -207,8 +220,18 @@ app.post('/api/seats', async (req, res) => {
       res.status(404).json({ error: 'Watched asset not found on selected network' });
       return;
     }
-    if (!Number.isFinite(triggerMask) || triggerMask <= 0) {
-      res.status(400).json({ error: 'Select at least one trigger condition' });
+    if (!isValidPositiveAmount(amount) || !isValidPositiveAmount(minExitAmount)) {
+      res.status(400).json({
+        error: 'amount and minExitAmount must be positive numbers with at most 7 decimal places',
+      });
+      return;
+    }
+    if (!isValidTriggerMask(triggerMask)) {
+      res.status(400).json({ error: 'triggerMask must be an integer between 1 and 31' });
+      return;
+    }
+    if (!isValidSeverity(minSeverity)) {
+      res.status(400).json({ error: 'minSeverity must be an integer between 0 and 100' });
       return;
     }
 
@@ -313,7 +336,12 @@ app.post('/api/seats/:id/manual-eject', async (req, res) => {
 
 app.post('/api/simulate-incident', async (req, res) => {
   const assetId = String(req.body.assetId || '').trim();
-  const triggerType = String(req.body.triggerType || 'FLAG_TOGGLE') as TriggerType;
+  const rawTriggerType = String(req.body.triggerType || 'FLAG_TOGGLE').trim();
+  if (!isValidTriggerType(rawTriggerType)) {
+    res.status(400).json({ error: `Invalid triggerType: ${rawTriggerType}` });
+    return;
+  }
+  const triggerType: TriggerType = rawTriggerType;
 
   const asset = state.assets.find((a) => a.id === assetId);
   if (!asset) {
