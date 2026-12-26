@@ -1,6 +1,7 @@
 import { Horizon } from '@stellar/stellar-sdk';
 import { Response } from 'express';
 import { diffSnapshots } from './analyzer.js';
+import { appendAuditEntry } from './auditLog.js';
 import { evaluateSeatsForAlert } from './ejector.js';
 import { fetchAssetSnapshot, fetchLatestLedger, HORIZON_URLS } from './horizon.js';
 import { notifyAlert, notifySeatTriggered } from './notifier.js';
@@ -210,11 +211,47 @@ export class WatchdogEngine {
       for (const alert of newAlerts) {
         this.broadcast('alert', alert);
         void notifyAlert(alert);
+        try {
+          appendAuditEntry({
+            timestamp: alert.createdAt,
+            type: 'alert',
+            network: alert.network,
+            assetId: alert.assetId,
+            ledgerSequence: alert.ledgerSequence,
+            evidenceHash: alert.evidenceHash,
+            txHash: alert.onChainTxHash,
+            summary: alert.title,
+            meta: {
+              triggerType: alert.triggerType,
+              severity: alert.severity,
+              watchtowerPubKey: alert.watchtowerPubKey,
+            },
+          });
+        } catch {
+          // Never crash poll loop on audit disk error
+        }
       }
       for (const seat of triggeredSeats) {
         this.broadcast('seat_triggered', seat);
         const matchedAlert = newAlerts.find((a) => a.id === seat.triggeredByAlertId);
         void notifySeatTriggered(seat, matchedAlert);
+        try {
+          appendAuditEntry({
+            timestamp: seat.triggeredAt || new Date().toISOString(),
+            type: 'seat_triggered',
+            network: seat.network,
+            assetId: seat.assetId,
+            txHash: seat.executionTxHash,
+            summary: `${seat.watchedCode} -> ${seat.exitAsset} (${seat.amount})`,
+            meta: {
+              seatId: seat.id,
+              owner: seat.owner,
+              triggeredByAlertId: seat.triggeredByAlertId,
+            },
+          });
+        } catch {
+          // Never crash poll loop on audit disk error
+        }
       }
     } finally {
       this.runningNetworks.delete(network);

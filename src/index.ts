@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import cors from 'cors';
 import express from 'express';
 import { computeRiskBreakdown, sha256Hex } from './analyzer.js';
+import { AuditEventType, readAuditEntries } from './auditLog.js';
 import {
   buildUnsignedEscapeXdr,
   evaluateSeatsForAlert,
@@ -9,6 +10,7 @@ import {
   quoteEscapeExit,
 } from './ejector.js';
 import { fetchAssetSnapshot, fetchLatestLedger } from './horizon.js';
+import { createRateLimiter } from './rateLimit.js';
 import { loadState, saveState } from './store.js';
 import {
   buildSacApproveXdr,
@@ -68,6 +70,11 @@ function requireApiKey(
   }
   res.status(401).json({ error: 'Unauthorized: invalid or missing API key' });
 }
+
+const publicApiLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: Number(process.env.PUBLIC_RATE_LIMIT_PER_MIN || 120),
+});
 
 app.use('/api', requireApiKey);
 
@@ -129,7 +136,7 @@ app.get('/api/state', (req, res) => {
   });
 });
 
-app.get('/api/trust/:network/:code/:issuer', (req, res) => {
+app.get('/api/trust/:network/:code/:issuer', publicApiLimiter, (req, res) => {
   const network: NetworkId = req.params.network === 'testnet' ? 'testnet' : 'mainnet';
   const code = String(req.params.code || '').trim();
   const issuer = String(req.params.issuer || '').trim();
@@ -180,7 +187,7 @@ app.get('/api/trust/:network/:code/:issuer', (req, res) => {
   });
 });
 
-app.get('/api/badge/:network/:code/:issuer.svg', (req, res) => {
+app.get('/api/badge/:network/:code/:issuer.svg', publicApiLimiter, (req, res) => {
   const network: NetworkId = req.params.network === 'testnet' ? 'testnet' : 'mainnet';
   const code = String(req.params.code || '').trim();
   const issuer = String(req.params.issuer || '').trim();
@@ -199,7 +206,29 @@ app.get('/api/badge/:network/:code/:issuer.svg', (req, res) => {
   res.send(svg);
 });
 
-app.get('/api/quote', async (req, res) => {
+app.get('/api/audit', publicApiLimiter, (req, res) => {
+  const limit = req.query.limit ? Number(req.query.limit) : 100;
+  const assetId = req.query.assetId ? String(req.query.assetId).trim() : undefined;
+  const typeParam = req.query.type ? String(req.query.type).trim() : undefined;
+  const validTypes = new Set<AuditEventType>([
+    'alert',
+    'seat_triggered',
+    'ttl_extended',
+    'quorum_attestation',
+  ]);
+  const type = typeParam && validTypes.has(typeParam as AuditEventType)
+    ? (typeParam as AuditEventType)
+    : undefined;
+
+  const entries = readAuditEntries({
+    limit: Number.isFinite(limit) ? limit : 100,
+    assetId,
+    type,
+  });
+  res.json({ entries, total: entries.length });
+});
+
+app.get('/api/quote', publicApiLimiter, async (req, res) => {
   try {
     const network: NetworkId = req.query.network === 'testnet' ? 'testnet' : 'mainnet';
     const assetId = String(req.query.assetId || '').trim();
