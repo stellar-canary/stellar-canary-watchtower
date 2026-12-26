@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import cors from 'cors';
 import express from 'express';
 import { computeRiskBreakdown, sha256Hex } from './analyzer.js';
-import { AuditEventType, readAuditEntries } from './auditLog.js';
+import { appendAuditEntry, AuditEventType, readAuditEntries } from './auditLog.js';
 import {
   buildUnsignedEscapeXdr,
   evaluateSeatsForAlert,
@@ -10,6 +10,7 @@ import {
   quoteEscapeExit,
 } from './ejector.js';
 import { fetchAssetSnapshot, fetchLatestLedger } from './horizon.js';
+import { getQuorumSummary, recordPeerAttestation } from './quorum.js';
 import { createRateLimiter } from './rateLimit.js';
 import { loadState, saveState } from './store.js';
 import {
@@ -226,6 +227,38 @@ app.get('/api/audit', publicApiLimiter, (req, res) => {
     type,
   });
   res.json({ entries, total: entries.length });
+});
+
+app.get('/api/quorum/status', (_req, res) => {
+  res.json(getQuorumSummary());
+});
+
+app.post('/api/quorum/attest', publicApiLimiter, (req, res) => {
+  const alert = req.body as CanaryAlert;
+  if (!alert || !alert.evidenceHash || !alert.assetId) {
+    res.status(400).json({ error: 'Valid signed CanaryAlert payload required' });
+    return;
+  }
+  const result = recordPeerAttestation(alert);
+  if (!result.accepted || !result.record) {
+    res.status(403).json({ error: result.reason || 'Attestation rejected' });
+    return;
+  }
+  try {
+    appendAuditEntry({
+      timestamp: new Date().toISOString(),
+      type: 'quorum_attestation',
+      network: alert.network,
+      assetId: alert.assetId,
+      ledgerSequence: alert.ledgerSequence,
+      evidenceHash: alert.evidenceHash,
+      summary: `Peer attestation from ${alert.watchtowerPubKey?.slice(0, 8)} (${result.record.signers.length}/${result.threshold})`,
+    });
+  } catch {
+    // Ignore disk audit write failure
+  }
+  watchdog.broadcast('quorum_attestation', result.record);
+  res.json(result);
 });
 
 app.get('/api/quote', publicApiLimiter, async (req, res) => {
