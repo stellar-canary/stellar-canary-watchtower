@@ -3,7 +3,9 @@ import test from 'node:test';
 import { Keypair } from '@stellar/stellar-sdk';
 import {
   computeProportionalExitAmounts,
+  fromStroops,
   getSorobanStatus,
+  runSeatTtlKeeper,
   signAlertAttestation,
   toStroops,
   verifyAlertAttestation,
@@ -89,4 +91,48 @@ test('renderTrustBadgeSvg escapes XML and renders grade and score', () => {
   assert.ok(svg.includes('USDC&lt;1&gt;'));
   assert.ok(svg.includes('A+ (100/100)'));
   assert.ok(svg.includes('#10b981'));
+});
+
+test('fromStroops converts stroops back to trimmed Stellar decimal strings', () => {
+  assert.equal(fromStroops(10_000_000n), '1');
+  assert.equal(fromStroops(123_456_789n), '12.3456789');
+  assert.equal(fromStroops(10_005_000_000n), '1000.5');
+  assert.equal(fromStroops(0n), '0');
+});
+
+test('runSeatTtlKeeper returns empty list when Soroban contract env is not configured', async () => {
+  const prev = process.env.EJECTOR_CONTRACT_MAINNET;
+  delete process.env.EJECTOR_CONTRACT_MAINNET;
+  try {
+    const res = await runSeatTtlKeeper([
+      {
+        id: 'seat_1',
+        network: 'mainnet',
+        owner: 'GABC',
+        assetId: 'mainnet:USDC:GDEF',
+        watchedCode: 'USDC',
+        watchedIssuer: 'GDEF',
+        exitAsset: 'XLM',
+        amount: '100',
+        minExitAmount: '90',
+        triggerMask: 2,
+        minSeverity: 80,
+        status: 'armed',
+        unsignedXdr: 'AAAA',
+        sorobanCallParams: {
+          method: 'arm_seat',
+          watchedCode: 'USDC',
+          exitAsset: 'XLM',
+          maxAmount: '100',
+          minExitAmount: '90',
+          triggerMask: 2,
+          minSeverity: 80,
+        },
+        createdAt: '2026-12-26T00:00:00.000Z',
+      },
+    ]);
+    assert.deepEqual(res, []);
+  } finally {
+    if (prev !== undefined) process.env.EJECTOR_CONTRACT_MAINNET = prev;
+  }
 });

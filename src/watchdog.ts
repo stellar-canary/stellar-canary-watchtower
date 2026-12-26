@@ -5,16 +5,19 @@ import { appendAuditEntry } from './auditLog.js';
 import { evaluateSeatsForAlert } from './ejector.js';
 import { fetchAssetSnapshot, fetchLatestLedger, HORIZON_URLS } from './horizon.js';
 import { notifyAlert, notifySeatTriggered } from './notifier.js';
+import { runSeatTtlKeeper } from './soroban.js';
 import { saveState } from './store.js';
 import { AssetSnapshot, CanaryAlert, EjectorSeat, NetworkId, StoreState } from './types.js';
 
 export const POLL_INTERVAL_MS = 5000;
+export const TTL_KEEPER_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
 export class WatchdogEngine {
   private state: StoreState;
   private sseClients: Set<Response> = new Set();
   private runningNetworks: Set<NetworkId> = new Set();
   private timer: NodeJS.Timeout | null = null;
+  private ttlKeeperTimer: NodeJS.Timeout | null = null;
   private streamClosers: Partial<Record<NetworkId, () => void>> = {};
   private reconnectTimers: Partial<Record<NetworkId, NodeJS.Timeout>> = {};
   private streamActive: Record<NetworkId, boolean> = {
@@ -72,6 +75,28 @@ export class WatchdogEngine {
     this.timer = setInterval(() => {
       void this.pollAll();
     }, POLL_INTERVAL_MS);
+    this.ttlKeeperTimer = setInterval(() => {
+      void this.runTtlKeeper();
+    }, TTL_KEEPER_INTERVAL_MS);
+  }
+
+  public async runTtlKeeper(): Promise<void> {
+    const extended = await runSeatTtlKeeper(this.state.seats);
+    for (const item of extended) {
+      try {
+        appendAuditEntry({
+          timestamp: new Date().toISOString(),
+          type: 'ttl_extended',
+          network: item.network,
+          assetId: item.assetId,
+          txHash: item.txHash,
+          summary: `Extended Soroban SeatPolicy TTL for ${item.seatId}`,
+          meta: { seatId: item.seatId },
+        });
+      } catch {
+        // Ignore audit disk errors
+      }
+    }
   }
 
   public stop(): void {
@@ -79,6 +104,10 @@ export class WatchdogEngine {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.ttlKeeperTimer) {
+      clearInterval(this.ttlKeeperTimer);
+      this.ttlKeeperTimer = null;
     }
     for (const net of ['mainnet', 'testnet'] as NetworkId[]) {
       this.streamClosers[net]?.();

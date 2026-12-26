@@ -56,6 +56,13 @@ export function toStroops(amount: string): bigint {
   return BigInt(whole) * 10_000_000n + BigInt(paddedFrac);
 }
 
+export function fromStroops(stroops: bigint): string {
+  if (stroops <= 0n) return '0';
+  const whole = stroops / 10_000_000n;
+  const frac = (stroops % 10_000_000n).toString().padStart(7, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
 /**
  * Clamp `amountIn` to the owner's available balance and scale `minExit` using
  * ceiling division so it matches the Soroban contract's proportional slippage check.
@@ -383,13 +390,28 @@ export async function triggerEjectOnChain(
     );
 
     const txHash = await submitSorobanInvocation(seat.network, filler, op);
+    let unwindNote = '';
+    if (txHash && process.env.FILLER_AUTO_UNWIND === 'true') {
+      const unwindHash = await unwindFillerInventoryOnSdex({
+        network: seat.network,
+        filler,
+        watchedCode: seat.watchedCode,
+        watchedIssuer: seat.watchedIssuer,
+        exitAsset: seat.exitAsset,
+        amount: fromStroops(amountInStroops),
+        minExitAmount: fromStroops(minExitStroops),
+      });
+      if (unwindHash) {
+        unwindNote = ` · SDEX unwind tx ${unwindHash.slice(0, 8)}`;
+      }
+    }
     const partialTag =
       amountInStroops < seatMaxStroops
         ? ` (partial balance-clamped exit)`
         : '';
     return {
       txHash,
-      note: `Submitted Soroban trigger_eject via filler relayer${partialTag}`,
+      note: `Submitted Soroban trigger_eject via filler relayer${partialTag}${unwindNote}`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Soroban trigger_eject failed';
@@ -419,4 +441,117 @@ export async function submitSignedXdr(
   const horizon = new Horizon.Server(HORIZON_URLS[network]);
   const res = await horizon.submitTransaction(tx);
   return { hash: res.hash, status: 'SUCCESS' };
+}
+
+async function unwindFillerInventoryOnSdex(params: {
+  network: NetworkId;
+  filler: Keypair;
+  watchedCode: string;
+  watchedIssuer: string;
+  exitAsset: 'USDC' | 'XLM';
+  amount: string;
+  minExitAmount: string;
+}): Promise<string | undefined> {
+  try {
+    const server = new Horizon.Server(HORIZON_URLS[params.network]);
+    const account = await server.loadAccount(params.filler.publicKey());
+    const sendAsset = new Asset(params.watchedCode, params.watchedIssuer);
+    const destAsset =
+      params.exitAsset === 'XLM'
+        ? Asset.native()
+        : new Asset(
+            'USDC',
+            params.network === 'mainnet'
+              ? 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'
+              : 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5'
+          );
+
+    const paths = await server
+      .strictSendPaths(sendAsset, params.amount, [destAsset])
+      .limit(1)
+      .call()
+      .catch(() => ({ records: [] }));
+    const discoveredPath = (paths.records[0]?.path || []).map((p) =>
+      p.asset_type === 'native'
+        ? Asset.native()
+        : new Asset(p.asset_code!, p.asset_issuer!)
+    );
+
+    const tx = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: getNetworkPassphrase(params.network),
+    })
+      .addOperation(
+        (await import('@stellar/stellar-sdk')).Operation.pathPaymentStrictSend({
+          sendAsset,
+          sendAmount: params.amount,
+          destination: params.filler.publicKey(),
+          destAsset,
+          destMin: params.minExitAmount,
+          path: discoveredPath,
+        })
+      )
+      .setTimeout(60)
+      .build();
+
+    tx.sign(params.filler);
+    const res = await server.submitTransaction(tx);
+    return res.hash;
+  } catch (err) {
+    console.error('[Soroban] SDEX filler unwind failed:', err);
+    return undefined;
+  }
+}
+
+export async function extendSeatTtlOnChain(
+  seat: EjectorSeat
+): Promise<string | undefined> {
+  const contractId = getContractId(seat.network);
+  const secret = process.env.FILLER_SECRET || process.env.WATCHTOWER_SECRET;
+  if (!contractId || !secret) return undefined;
+
+  try {
+    const keeper = Keypair.fromSecret(secret.trim());
+    const contract = new Contract(contractId);
+    const watchedSac = resolveSacContractId(
+      seat.network,
+      seat.watchedCode,
+      seat.watchedIssuer
+    );
+    const op = contract.call(
+      'extend_seat_ttl',
+      new Address(seat.owner).toScVal(),
+      new Address(watchedSac).toScVal()
+    );
+    return await submitSorobanInvocation(seat.network, keeper, op);
+  } catch (err) {
+    console.error('[Soroban] extend_seat_ttl failed:', err);
+    return undefined;
+  }
+}
+
+export async function runSeatTtlKeeper(
+  seats: EjectorSeat[]
+): Promise<Array<{ seatId: string; network: NetworkId; assetId: string; txHash: string }>> {
+  const extended: Array<{
+    seatId: string;
+    network: NetworkId;
+    assetId: string;
+    txHash: string;
+  }> = [];
+
+  for (const seat of seats) {
+    if (seat.status !== 'armed') continue;
+    if (!getContractId(seat.network)) continue;
+    const txHash = await extendSeatTtlOnChain(seat);
+    if (txHash) {
+      extended.push({
+        seatId: seat.id,
+        network: seat.network,
+        assetId: seat.assetId,
+        txHash,
+      });
+    }
+  }
+  return extended;
 }
