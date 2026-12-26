@@ -1,7 +1,8 @@
+import { Horizon } from '@stellar/stellar-sdk';
 import { Response } from 'express';
 import { diffSnapshots } from './analyzer.js';
 import { evaluateSeatsForAlert } from './ejector.js';
-import { fetchAssetSnapshot, fetchLatestLedger } from './horizon.js';
+import { fetchAssetSnapshot, fetchLatestLedger, HORIZON_URLS } from './horizon.js';
 import { notifyAlert, notifySeatTriggered } from './notifier.js';
 import { saveState } from './store.js';
 import { AssetSnapshot, CanaryAlert, EjectorSeat, NetworkId, StoreState } from './types.js';
@@ -13,6 +14,13 @@ export class WatchdogEngine {
   private sseClients: Set<Response> = new Set();
   private runningNetworks: Set<NetworkId> = new Set();
   private timer: NodeJS.Timeout | null = null;
+  private streamClosers: Partial<Record<NetworkId, () => void>> = {};
+  private reconnectTimers: Partial<Record<NetworkId, NodeJS.Timeout>> = {};
+  private streamActive: Record<NetworkId, boolean> = {
+    mainnet: false,
+    testnet: false,
+  };
+  private stopped = false;
 
   constructor(state: StoreState) {
     this.state = state;
@@ -48,19 +56,68 @@ export class WatchdogEngine {
     }
   }
 
+  public getStreamStatus(): Record<NetworkId, boolean> {
+    return { ...this.streamActive };
+  }
+
   public start(): void {
     if (this.timer) return;
+    this.stopped = false;
     // Initial immediate poll for both networks
     void this.pollAll();
+    this.startLedgerStream('mainnet');
+    this.startLedgerStream('testnet');
+    // Fallback safety poll every 5s in case a stream drops or no ledgers arrive
     this.timer = setInterval(() => {
       void this.pollAll();
     }, POLL_INTERVAL_MS);
   }
 
   public stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    for (const net of ['mainnet', 'testnet'] as NetworkId[]) {
+      this.streamClosers[net]?.();
+      delete this.streamClosers[net];
+      if (this.reconnectTimers[net]) {
+        clearTimeout(this.reconnectTimers[net]);
+        delete this.reconnectTimers[net];
+      }
+      this.streamActive[net] = false;
+    }
+  }
+
+  private startLedgerStream(network: NetworkId): void {
+    if (this.stopped || this.streamClosers[network]) return;
+    try {
+      const server = new Horizon.Server(HORIZON_URLS[network]);
+      const closeStream = server
+        .ledgers()
+        .cursor('now')
+        .stream({
+          onmessage: (ledger) => {
+            this.streamActive[network] = true;
+            const seq = typeof ledger?.sequence === 'number' ? ledger.sequence : undefined;
+            void this.pollNetwork(network, seq);
+          },
+          onerror: () => {
+            this.streamActive[network] = false;
+            this.streamClosers[network]?.();
+            delete this.streamClosers[network];
+            if (!this.stopped && !this.reconnectTimers[network]) {
+              this.reconnectTimers[network] = setTimeout(() => {
+                delete this.reconnectTimers[network];
+                this.startLedgerStream(network);
+              }, 10_000);
+            }
+          },
+        });
+      this.streamClosers[network] = closeStream;
+    } catch {
+      this.streamActive[network] = false;
     }
   }
 
@@ -68,7 +125,7 @@ export class WatchdogEngine {
     await Promise.all([this.pollNetwork('mainnet'), this.pollNetwork('testnet')]);
   }
 
-  public async pollNetwork(network: NetworkId): Promise<void> {
+  public async pollNetwork(network: NetworkId, knownLedger?: number): Promise<void> {
     if (this.runningNetworks.has(network)) return;
     this.runningNetworks.add(network);
 
@@ -76,14 +133,21 @@ export class WatchdogEngine {
       const networkAssets = this.state.assets.filter((a) => a.network === network);
       if (networkAssets.length === 0) return;
 
-      let ledger = this.state.latestLedgers[network] || 0;
-      try {
-        ledger = await fetchLatestLedger(network);
-        if (ledger > 0) {
-          this.state.latestLedgers[network] = ledger;
+      let ledger = knownLedger && knownLedger > 0
+        ? knownLedger
+        : this.state.latestLedgers[network] || 0;
+      if (!knownLedger) {
+        try {
+          const fetched = await fetchLatestLedger(network);
+          if (fetched > 0) {
+            ledger = fetched;
+          }
+        } catch {
+          // Keep previous ledger if Horizon ledger endpoint times out
         }
-      } catch {
-        // Keep previous ledger if Horizon ledger endpoint times out
+      }
+      if (ledger > 0) {
+        this.state.latestLedgers[network] = ledger;
       }
 
       const snapshots: AssetSnapshot[] = [];

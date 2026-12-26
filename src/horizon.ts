@@ -222,6 +222,7 @@ export async function fetchAssetSnapshot(
       supply,
       numAccounts,
       xlmBidDepth,
+      governanceProfile: asset.governanceProfile ?? 'permissionless',
     };
 
     return {
@@ -250,6 +251,7 @@ export async function fetchAssetSnapshot(
       supply: '0',
       numAccounts: 0,
       xlmBidDepth: '0',
+      governanceProfile: asset.governanceProfile ?? 'permissionless',
       fetchError: err instanceof Error ? err.message : 'Horizon fetch error',
     };
 

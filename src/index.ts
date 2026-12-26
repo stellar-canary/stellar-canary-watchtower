@@ -17,9 +17,11 @@ import {
   submitSignedXdr,
 } from './soroban.js';
 import { createTestnetSandbox, mutateTestnetSandbox } from './testnetSandbox.js';
+import { renderTrustBadgeSvg } from './trustBadge.js';
 import {
   CanaryAlert,
   EjectorSeat,
+  GovernanceProfile,
   NetworkId,
   TRIGGER_CRITICAL_SCORE,
   TRIGGER_FLAG_TOGGLE,
@@ -92,6 +94,7 @@ app.get('/api/health', (_req, res) => {
     lastTickAt: state.lastTickAt,
     watchedCount: state.assets.length,
     armedSeatsCount: state.seats.filter((s) => s.status === 'armed').length,
+    streamActive: watchdog.getStreamStatus(),
     soroban: {
       mainnet: getSorobanStatus('mainnet'),
       testnet: getSorobanStatus('testnet'),
@@ -121,8 +124,79 @@ app.get('/api/state', (req, res) => {
     alerts,
     seats,
     soroban: getSorobanStatus(network),
+    streamActive: watchdog.getStreamStatus()[network],
     sandbox: network === 'testnet' ? sanitizeSandbox(state.sandbox) : null,
   });
+});
+
+app.get('/api/trust/:network/:code/:issuer', (req, res) => {
+  const network: NetworkId = req.params.network === 'testnet' ? 'testnet' : 'mainnet';
+  const code = String(req.params.code || '').trim();
+  const issuer = String(req.params.issuer || '').trim();
+  if (!isValidAssetCode(code) || !isValidStellarPublicKey(issuer)) {
+    res.status(400).json({ error: 'Invalid asset code or Stellar issuer address' });
+    return;
+  }
+
+  const assetId = `${network}:${code}:${issuer}`;
+  const asset = state.assets.find((a) => a.id === assetId);
+  const snapshot = state.snapshots[assetId] || null;
+  const recentAlerts = state.alerts
+    .filter((al) => al.assetId === assetId && !al.simulated)
+    .slice(0, 10);
+
+  if (!asset || !snapshot) {
+    res.status(404).json({
+      watched: false,
+      assetId,
+      network,
+      code,
+      issuer,
+      error: 'Asset is not currently watched by this Watchtower',
+    });
+    return;
+  }
+
+  res.setHeader('Cache-Control', 'public, max-age=10');
+  res.json({
+    watched: true,
+    assetId,
+    network,
+    code,
+    issuer,
+    label: asset.label,
+    governanceProfile: asset.governanceProfile ?? 'permissionless',
+    ledgerSequence: snapshot.ledgerSequence,
+    checkedAt: snapshot.checkedAt,
+    risk: snapshot.risk,
+    flags: snapshot.flags,
+    toml: {
+      domain: snapshot.homeDomain,
+      reachable: snapshot.toml.reachable,
+      sha256: snapshot.toml.sha256,
+      assetListed: snapshot.toml.assetListed,
+    },
+    recentAlerts,
+  });
+});
+
+app.get('/api/badge/:network/:code/:issuer.svg', (req, res) => {
+  const network: NetworkId = req.params.network === 'testnet' ? 'testnet' : 'mainnet';
+  const code = String(req.params.code || '').trim();
+  const issuer = String(req.params.issuer || '').trim();
+  const assetId = `${network}:${code}:${issuer}`;
+  const snapshot = state.snapshots[assetId];
+
+  const svg = renderTrustBadgeSvg({
+    code: code || 'ASSET',
+    grade: snapshot?.risk.grade ?? 'F',
+    score: snapshot?.risk.score ?? 0,
+    watched: Boolean(snapshot),
+  });
+
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=10');
+  res.send(svg);
 });
 
 app.get('/api/quote', async (req, res) => {
@@ -207,6 +281,8 @@ app.post('/api/assets', async (req, res) => {
     const code = String(req.body.code || '').trim();
     const issuer = String(req.body.issuer || '').trim();
     const label = String(req.body.label || `${code} Issuer`).trim();
+    const governanceProfile: GovernanceProfile =
+      req.body.governanceProfile === 'regulated' ? 'regulated' : 'permissionless';
 
     if (!isValidAssetCode(code) || !isValidStellarPublicKey(issuer)) {
       res.status(400).json({ error: 'Valid Stellar asset code (1-12 chars) and G... issuer address required' });
@@ -226,6 +302,7 @@ app.post('/api/assets', async (req, res) => {
       code,
       issuer,
       label,
+      governanceProfile,
       addedAt: new Date().toISOString(),
     };
 

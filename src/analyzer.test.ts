@@ -99,6 +99,23 @@ test('diffSnapshots detects flag toggle, signer change, TOML takedown, and TOML 
   assert.ok(types.has('TOML_TAMPER'));
 });
 
+test('computeRiskBreakdown does not penalize compliance flags under regulated profile', () => {
+  const regulated = makeSnapshot({
+    governanceProfile: 'regulated',
+    flags: {
+      authRequired: true,
+      authRevocable: true,
+      authImmutable: false,
+      authClawbackEnabled: true,
+    },
+  });
+  const risk = computeRiskBreakdown(regulated, 0);
+  assert.equal(risk.score, 100);
+  assert.equal(risk.grade, 'A+');
+  assert.ok(risk.factors.some((f) => f.code === 'CLAWBACK_REGULATED'));
+  assert.ok(risk.factors.some((f) => f.code === 'REVOCABLE_REGULATED'));
+});
+
 test('diffSnapshots catches gradual supply mint across rolling history window', () => {
   const oldest = makeSnapshot({ supply: '1000' });
   const prev = makeSnapshot({ supply: '1100' }); // +10% (below 15% single-tick)

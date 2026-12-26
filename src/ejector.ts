@@ -8,7 +8,7 @@ import {
   TransactionBuilder,
 } from '@stellar/stellar-sdk';
 import { HORIZON_URLS } from './horizon.js';
-import { publishAlertOnChain, triggerEjectOnChain } from './soroban.js';
+import { publishAlertOnChain, signAlertAttestation, triggerEjectOnChain } from './soroban.js';
 import { CanaryAlert, EjectorSeat, NetworkId, StoreState } from './types.js';
 
 const MAINNET_USDC_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
@@ -229,6 +229,14 @@ export async function evaluateSeatsForAlert(
   alert: CanaryAlert
 ): Promise<EjectorSeat[]> {
   const triggered: EjectorSeat[] = [];
+
+  if (!alert.simulated && !alert.signature) {
+    const attestation = signAlertAttestation(alert);
+    if (attestation) {
+      alert.watchtowerPubKey = attestation.watchtowerPubKey;
+      alert.signature = attestation.signature;
+    }
+  }
 
   if (!alert.simulated && !alert.onChainTxHash) {
     const txHash = await publishAlertOnChain(alert);

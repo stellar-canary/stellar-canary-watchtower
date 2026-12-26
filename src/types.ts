@@ -1,4 +1,5 @@
 export type NetworkId = 'mainnet' | 'testnet';
+export type GovernanceProfile = 'regulated' | 'permissionless';
 
 export const TRIGGER_SIGNER_CHANGE = 1;
 export const TRIGGER_FLAG_TOGGLE = 2;
@@ -70,6 +71,7 @@ export interface AssetSnapshot {
   supply: string;
   numAccounts: number;
   xlmBidDepth: string;
+  governanceProfile?: GovernanceProfile;
   risk: RiskBreakdown;
   fetchError?: string;
 }
@@ -81,6 +83,7 @@ export interface WatchedAsset {
   issuer: string;
   label: string;
   addedAt: string;
+  governanceProfile?: GovernanceProfile;
   isSandbox?: boolean;
 }
 
@@ -100,6 +103,8 @@ export interface CanaryAlert {
   createdAt: string;
   simulated: boolean;
   onChainTxHash?: string;
+  watchtowerPubKey?: string;
+  signature?: string;
 }
 
 export type SeatStatus = 'armed' | 'triggered' | 'disarmed';

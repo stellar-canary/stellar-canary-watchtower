@@ -17,15 +17,25 @@ export function computeRiskBreakdown(
 ): RiskBreakdown {
   let score = 100;
   const factors: RiskFactor[] = [];
+  const isRegulated = snapshot.governanceProfile === 'regulated';
 
   if (snapshot.flags.authClawbackEnabled) {
-    score -= 28;
-    factors.push({
-      code: 'CLAWBACK_ENABLED',
-      label: 'Issuer has AUTH_CLAWBACK_ENABLED (can burn/reclaim held balances)',
-      impact: -28,
-      severity: 'danger',
-    });
+    if (isRegulated) {
+      factors.push({
+        code: 'CLAWBACK_REGULATED',
+        label: 'Clawback enabled (expected under regulated issuer profile)',
+        impact: 0,
+        severity: 'ok',
+      });
+    } else {
+      score -= 28;
+      factors.push({
+        code: 'CLAWBACK_ENABLED',
+        label: 'Issuer has AUTH_CLAWBACK_ENABLED (can burn/reclaim held balances)',
+        impact: -28,
+        severity: 'danger',
+      });
+    }
   } else {
     factors.push({
       code: 'NO_CLAWBACK',
@@ -36,13 +46,22 @@ export function computeRiskBreakdown(
   }
 
   if (snapshot.flags.authRevocable) {
-    score -= 20;
-    factors.push({
-      code: 'AUTH_REVOCABLE',
-      label: 'Issuer has AUTH_REVOCABLE (can freeze holder trustlines)',
-      impact: -20,
-      severity: 'warn',
-    });
+    if (isRegulated) {
+      factors.push({
+        code: 'REVOCABLE_REGULATED',
+        label: 'Trustline freeze enabled (expected under regulated issuer profile)',
+        impact: 0,
+        severity: 'ok',
+      });
+    } else {
+      score -= 20;
+      factors.push({
+        code: 'AUTH_REVOCABLE',
+        label: 'Issuer has AUTH_REVOCABLE (can freeze holder trustlines)',
+        impact: -20,
+        severity: 'warn',
+      });
+    }
   } else {
     factors.push({
       code: 'NO_FREEZE',
@@ -53,13 +72,22 @@ export function computeRiskBreakdown(
   }
 
   if (!snapshot.flags.authImmutable) {
-    score -= 12;
-    factors.push({
-      code: 'NOT_IMMUTABLE',
-      label: 'Issuer flags are mutable (AUTH_IMMUTABLE not set)',
-      impact: -12,
-      severity: 'warn',
-    });
+    if (isRegulated) {
+      factors.push({
+        code: 'MUTABLE_REGULATED',
+        label: 'Mutable flags (expected under regulated issuer profile)',
+        impact: 0,
+        severity: 'ok',
+      });
+    } else {
+      score -= 12;
+      factors.push({
+        code: 'NOT_IMMUTABLE',
+        label: 'Issuer flags are mutable (AUTH_IMMUTABLE not set)',
+        impact: -12,
+        severity: 'warn',
+      });
+    }
   } else {
     factors.push({
       code: 'IMMUTABLE',

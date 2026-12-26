@@ -56,6 +56,91 @@ export function toStroops(amount: string): bigint {
   return BigInt(whole) * 10_000_000n + BigInt(paddedFrac);
 }
 
+/**
+ * Clamp `amountIn` to the owner's available balance and scale `minExit` using
+ * ceiling division so it matches the Soroban contract's proportional slippage check.
+ */
+export function computeProportionalExitAmounts(
+  seatAmountStroops: bigint,
+  minExitStroops: bigint,
+  availableBalanceStroops: bigint
+): { amountIn: bigint; minExit: bigint } | null {
+  if (seatAmountStroops <= 0n || availableBalanceStroops <= 0n) {
+    return null;
+  }
+  const amountIn =
+    availableBalanceStroops < seatAmountStroops
+      ? availableBalanceStroops
+      : seatAmountStroops;
+  const minExit =
+    (minExitStroops * amountIn + seatAmountStroops - 1n) / seatAmountStroops;
+  return { amountIn, minExit };
+}
+
+function buildAttestationPayload(alert: CanaryAlert): Buffer {
+  return Buffer.from(
+    `${alert.network}:${alert.assetId}:${alert.triggerMask}:${alert.severity}:${alert.evidenceHash}:${alert.ledgerSequence}`,
+    'utf8'
+  );
+}
+
+export function signAlertAttestation(
+  alert: CanaryAlert
+): { watchtowerPubKey: string; signature: string } | null {
+  const secret = process.env.WATCHTOWER_SECRET?.trim();
+  if (!secret) return null;
+  try {
+    const kp = Keypair.fromSecret(secret);
+    const sig = kp.sign(buildAttestationPayload(alert));
+    return {
+      watchtowerPubKey: kp.publicKey(),
+      signature: sig.toString('hex'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function verifyAlertAttestation(alert: CanaryAlert): boolean {
+  if (!alert.watchtowerPubKey || !alert.signature) return false;
+  try {
+    const kp = Keypair.fromPublicKey(alert.watchtowerPubKey);
+    return kp.verify(
+      buildAttestationPayload(alert),
+      Buffer.from(alert.signature, 'hex')
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function fetchOwnerAssetBalanceStroops(
+  network: NetworkId,
+  owner: string,
+  code: string,
+  issuer: string
+): Promise<bigint | null> {
+  try {
+    const server = new Horizon.Server(HORIZON_URLS[network]);
+    const account = await server.loadAccount(owner);
+    const match = account.balances.find((b) => {
+      if (code === 'XLM' && !issuer) {
+        return b.asset_type === 'native';
+      }
+      return (
+        'asset_code' in b &&
+        'asset_issuer' in b &&
+        b.asset_code === code &&
+        b.asset_issuer === issuer
+      );
+    });
+    if (!match) return 0n;
+    return toStroops(match.balance);
+  } catch {
+    return null;
+  }
+}
+
 function resolveSacContractId(
   network: NetworkId,
   code: string,
@@ -262,19 +347,49 @@ export async function triggerEjectOnChain(
       seat.watchedIssuer
     );
 
+    const seatMaxStroops = toStroops(seat.amount);
+    const seatMinExitStroops = toStroops(seat.minExitAmount);
+    const liveBalance = await fetchOwnerAssetBalanceStroops(
+      seat.network,
+      seat.owner,
+      seat.watchedCode,
+      seat.watchedIssuer
+    );
+
+    let amountInStroops = seatMaxStroops;
+    let minExitStroops = seatMinExitStroops;
+    if (liveBalance !== null) {
+      const clamped = computeProportionalExitAmounts(
+        seatMaxStroops,
+        seatMinExitStroops,
+        liveBalance
+      );
+      if (!clamped) {
+        return {
+          note: `Skipped trigger_eject: owner ${seat.owner} holds 0 ${seat.watchedCode}.`,
+        };
+      }
+      amountInStroops = clamped.amountIn;
+      minExitStroops = clamped.minExit;
+    }
+
     const op = contract.call(
       'trigger_eject',
       new Address(seat.owner).toScVal(),
       new Address(watchedSac).toScVal(),
       new Address(filler.publicKey()).toScVal(),
-      nativeToScVal(toStroops(seat.amount), { type: 'i128' }),
-      nativeToScVal(toStroops(seat.minExitAmount), { type: 'i128' })
+      nativeToScVal(amountInStroops, { type: 'i128' }),
+      nativeToScVal(minExitStroops, { type: 'i128' })
     );
 
     const txHash = await submitSorobanInvocation(seat.network, filler, op);
+    const partialTag =
+      amountInStroops < seatMaxStroops
+        ? ` (partial balance-clamped exit)`
+        : '';
     return {
       txHash,
-      note: `Submitted Soroban trigger_eject via filler relayer (${seat.amount} ${seat.watchedCode} -> ${seat.exitAsset})`,
+      note: `Submitted Soroban trigger_eject via filler relayer${partialTag}`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Soroban trigger_eject failed';

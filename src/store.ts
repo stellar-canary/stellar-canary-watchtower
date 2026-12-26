@@ -15,6 +15,7 @@ export const SEED_ASSETS: WatchedAsset[] = [
     code: 'USDC',
     issuer: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
     label: 'Circle USD Coin',
+    governanceProfile: 'regulated',
     addedAt: new Date().toISOString(),
   },
   {
@@ -23,6 +24,7 @@ export const SEED_ASSETS: WatchedAsset[] = [
     code: 'EURC',
     issuer: 'GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4ITNPP2',
     label: 'Circle Euro Coin',
+    governanceProfile: 'regulated',
     addedAt: new Date().toISOString(),
   },
   {
@@ -31,6 +33,7 @@ export const SEED_ASSETS: WatchedAsset[] = [
     code: 'yUSDC',
     issuer: 'GDGTVWSM4MGS4T7Z6W4RPWOCHE2I6RDFCIFZGS3DOA63LWQTRNZNTTFF',
     label: 'UltraStellar yUSDC',
+    governanceProfile: 'regulated',
     addedAt: new Date().toISOString(),
   },
   {
@@ -39,6 +42,7 @@ export const SEED_ASSETS: WatchedAsset[] = [
     code: 'AQUA',
     issuer: 'GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFJYQMXPKWRRM5PAV7Y4M67AQUA',
     label: 'Aquarius Governance',
+    governanceProfile: 'permissionless',
     addedAt: new Date().toISOString(),
   },
   {
@@ -47,6 +51,7 @@ export const SEED_ASSETS: WatchedAsset[] = [
     code: 'SHX',
     issuer: 'GDSTRSHXHGJ7ZIVRBXEYE5Q74XUVCUSEKEBR7UCHEUUEK72N7I7KJ6JH',
     label: 'Stronghold SHX',
+    governanceProfile: 'regulated',
     addedAt: new Date().toISOString(),
   },
   {
@@ -55,6 +60,7 @@ export const SEED_ASSETS: WatchedAsset[] = [
     code: 'USDC',
     issuer: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
     label: 'Circle Testnet USDC',
+    governanceProfile: 'regulated',
     addedAt: new Date().toISOString(),
   },
 ];
